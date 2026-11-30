@@ -46,24 +46,43 @@ const MANUAL_OUT_EMAILS = [
 
 // --- Funciones Dinámicas de Tiempo y Tiers ---
 function getCycleDays(planName, variantTitle) {
-  const textToAnalyze = `${planName || ""} ${variantTitle || ""}`.toLowerCase();
+  const text = `${planName || ""} ${variantTitle || ""}`.toLowerCase();
 
-  if (
-    textToAnalyze.includes("anual") ||
-    textToAnalyze.includes("year") ||
-    textToAnalyze.includes("12 meses")
-  )
-    return 365;
-  if (textToAnalyze.includes("semestral") || textToAnalyze.includes("6 month"))
-    return 180;
-  if (
-    textToAnalyze.includes("trimestral") ||
-    textToAnalyze.includes("3 month") ||
-    textToAnalyze.includes("90 day")
-  )
-    return 90;
+  // Semestral se comprueba ANTES que anual: "Half-yearly" contiene "year" y antes
+  // se leía como anual (380 días de margen en vez de 195).
+  if (/semestral|half[- ]?year|semi[- ]?ann?ual|\b6 (month|meses)/.test(text)) return 180;
+  if (/anual|annual|year|\b12 (month|meses)/.test(text)) return 365;
+  if (/trimestral|quarter|\b3 (month|meses)|\b90 (day|d[ií]a)/.test(text)) return 90;
 
   return 30;
+}
+
+// Los packs de compra única (Refill, Welcome Pack, Pack Anual...) se venden con un
+// selling plan llamado "Compra única / One time purchase", o con la variante
+// "Compra única". Llevan selling plan pero NO son una suscripción.
+function isOneTimePurchaseItem(item) {
+  const text = `${item?.sellingPlan?.name || ""} ${item?.variant?.title || ""}`;
+  return /compra [uú]nica|one[- ]time/i.test(text);
+}
+
+function isSubscriptionItem(item) {
+  return !!item?.sellingPlan && !isOneTimePurchaseItem(item);
+}
+
+// Un pedido cuenta como de suscripción si lleva un artículo de suscripción o si
+// Subify lo etiquetó como tal.
+function isSubscriptionOrder(order) {
+  const hasSubscriptionItem = (order.lineItems?.nodes || []).some(isSubscriptionItem);
+  const hasSubifyTag = (order.tags || []).some((tag) => {
+    const t = tag.toLowerCase();
+    return (
+      t.includes("subi subscription") ||
+      t.includes("subify") ||
+      t.includes("recurring") ||
+      t.includes("subscription")
+    );
+  });
+  return hasSubscriptionItem || hasSubifyTag;
 }
 
 function tierTagFromSellingPlanName(planName, variantTitle) {
@@ -87,7 +106,7 @@ function splitSubOrdersByLine(orders) {
   const men = [];
   for (const order of orders) {
     const nodes = order.lineItems?.nodes || [];
-    const planNodes = nodes.filter((n) => n.sellingPlan);
+    const planNodes = nodes.filter(isSubscriptionItem);
     if (planNodes.length) {
       const menNodes = planNodes.filter(isMenLineItem);
       const womanNodes = planNodes.filter((n) => !isMenLineItem(n));
@@ -139,7 +158,7 @@ function buildBlocksFromOrders(orders) {
   let curStart = new Date(sorted[0].createdAt).getTime();
   let curEnd = curStart;
 
-  let firstItem = sorted[0].lineItems.nodes.find((item) => item.sellingPlan);
+  let firstItem = sorted[0].lineItems.nodes.find(isSubscriptionItem);
   let lastPlanName = firstItem?.sellingPlan.name || "";
   let lastVariantTitle = firstItem?.variant?.title || "";
 
@@ -163,9 +182,7 @@ function buildBlocksFromOrders(orders) {
       curEnd = orderDate;
     }
 
-    const currentItem = sorted[i].lineItems.nodes.find(
-      (item) => item.sellingPlan,
-    );
+    const currentItem = sorted[i].lineItems.nodes.find(isSubscriptionItem);
     if (currentItem) {
       lastPlanName = currentItem.sellingPlan.name || "";
       lastVariantTitle = currentItem.variant?.title || "";
@@ -308,22 +325,7 @@ async function getSubscriptionOrdersForCustomer(customerGid) {
     }
   }
 
-  const subOrders = rawOrders.filter((order) => {
-    const hasSellingPlan = order.lineItems.nodes.some(
-      (item) => item.sellingPlan !== null,
-    );
-    const orderTags = order.tags || [];
-    const hasSubifyTag = orderTags.some((tag) => {
-      const t = tag.toLowerCase();
-      return (
-        t.includes("subi subscription") ||
-        t.includes("subify") ||
-        t.includes("recurring") ||
-        t.includes("subscription")
-      );
-    });
-    return hasSellingPlan || hasSubifyTag;
-  });
+  const subOrders = rawOrders.filter(isSubscriptionOrder);
 
   const result = subOrders.map((order) => ({ ...order, status: "ACTIVE" }));
 
@@ -523,6 +525,9 @@ module.exports = {
   QUALIFY_DAYS,
   REENGAGE_WINDOW_DAYS,
   MAX_DAYS_BETWEEN_ORDERS,
+  getCycleDays,
+  isSubscriptionItem,
+  isSubscriptionOrder,
   tierTagFromSellingPlanName,
   buildBlocksFromOrders,
   decideTag,

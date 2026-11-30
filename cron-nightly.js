@@ -9,17 +9,29 @@ const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 async function getTaggedCustomers() {
   console.log("🔍 Buscando clientes que ya tienen etiquetas VIP...");
   const query = `
-    query getTagged($query: String!) {
-      customers(first: 250, query: $query) {
+    query getTagged($query: String!, $after: String) {
+      customers(first: 250, query: $query, after: $after) {
         nodes { id }
+        pageInfo { hasNextPage endCursor }
       }
     }
   `;
   // Incluye las etiquetas antiguas para que sus clientes migren al modelo por línea.
   const searchQuery = MANAGED_TAGS.map((t) => `tag:'${t}'`).join(" OR ");
 
-  const data = await shopifyGraphQL(query, { query: searchQuery });
-  const ids = data.customers?.nodes.map((n) => n.id) || [];
+  // Se recorren todas las páginas: antes se leía solo la primera (250 clientes) y, con
+  // un club mayor, los miembros sin pedidos recientes dejarían de revisarse.
+  const ids = [];
+  let after = null;
+  let pages = 0;
+  do {
+    const data = await shopifyGraphQL(query, { query: searchQuery, after });
+    const conn = data.customers;
+    ids.push(...(conn?.nodes || []).map((n) => n.id));
+    after = conn?.pageInfo?.hasNextPage ? conn.pageInfo.endCursor : null;
+    pages++;
+    if (after) await delay(250);
+  } while (after && pages < 40);
   console.log(`   ✅ Encontrados: ${ids.length} clientes etiquetados.`);
   return ids;
 }

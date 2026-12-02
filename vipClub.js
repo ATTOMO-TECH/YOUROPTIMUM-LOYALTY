@@ -445,24 +445,36 @@ async function reconcileCustomer(customerGid, now = Date.now()) {
     }
   }
 
-  // Política del cliente (oct-2026): al CANCELAR la suscripción, la pertenencia al club
-  // termina como mucho 15 días después, sea cual sea el plan (mensual, trimestral o anual).
-  // Subify no expone la fecha de cancelación por API, así que el cron marca la primera
-  // noche en que ve al cliente cancelado (etiqueta club-baja-AAAA-MM-DD) y ejecuta la baja
-  // cuando la marca cumple 15 días. Si reactiva o pausa, la marca se retira sin efecto.
+  // Política del cliente (oct-2026, ampliada dic-2026): al CANCELAR o PAUSAR la
+  // suscripción, la pertenencia al club termina como mucho 15 días después, sea cual
+  // sea el plan (mensual, trimestral, semestral o anual). Subify no expone la fecha
+  // del evento por API, así que el cron marca la primera noche en que ve al cliente
+  // en ese estado (etiqueta club-baja-AAAA-MM-DD) y ejecuta la baja cuando la marca
+  // cumple 15 días. Si reactiva (vuelve "Has Active Subscription"), la marca se
+  // retira sin efecto. El IMPAGO no tiene marca propia: la etiqueta 'payment failure'
+  // desactiva el keep-alive y aplica la regla de inactividad (ciclo+15). Si el cobro
+  // falla en su fecha, eso equivale a 15 días después del impago; si la entrega se
+  // había movido y el cobro falla más tarde, la baja llega antes (la etiqueta es
+  // pegajosa y no lleva fecha, así que el impago no se puede fechar).
   const CANCEL_MARK_PREFIX = "club-baja-";
   const cancelMark = currentTags.map((t) => t.trim()).find((t) => t.startsWith(CANCEL_MARK_PREFIX));
   const custTagsTrim = (subOrders._customerTags || []).map((t) => t.trim());
-  const cancelledOnly =
-    custTagsTrim.includes("Has Cancelled Subscription") &&
-    !custTagsTrim.includes("Has Active Subscription") &&
-    !custTagsTrim.includes("Has Paused Subscription");
+  const hasActiveTag = custTagsTrim.includes("Has Active Subscription");
+  const hasPausedTag = custTagsTrim.includes("Has Paused Subscription");
+  const hasCancelledTag = custTagsTrim.includes("Has Cancelled Subscription");
+  // Sin ninguna suscripción activa y con alguna cancelada o pausada → baja en 15 días.
+  const exitPending = !hasActiveTag && (hasCancelledTag || hasPausedTag);
+  const exitReason = hasCancelledTag
+    ? hasPausedTag
+      ? "cancelación/pausa"
+      : "cancelación"
+    : "pausa";
   const marksToRemove = [];
   let markToAdd = null;
-  // Estando cancelado se pueden CONSERVAR etiquetas del club (hasta la baja a 15 días),
-  // pero nunca ganarlas: sin esto, tras la baja la regla de inactividad re-añadiría al
-  // cliente la noche siguiente (p. ej. anuales, cuya ventana es de 380 días).
-  if (!isWhitelisted && cancelledOnly) {
+  // Estando cancelado o pausado se pueden CONSERVAR etiquetas del club (hasta la baja
+  // a 15 días), pero nunca ganarlas: sin esto, tras la baja la regla de inactividad
+  // re-añadiría al cliente la noche siguiente (p. ej. anuales, ventana de 380 días).
+  if (!isWhitelisted && exitPending) {
     const currentVipNow = currentTags.map((t) => t.trim()).filter((t) => VIP_TAGS.includes(t));
     desired = desired.filter((t) => currentVipNow.includes(t));
   }
@@ -474,10 +486,10 @@ async function reconcileCustomer(customerGid, now = Date.now()) {
     (m, o) => Math.max(m, new Date(o.createdAt).getTime() || 0),
     0,
   );
-  if (!isWhitelisted && !isForcedOut && cancelledOnly && holdsClub) {
+  if (!isWhitelisted && !isForcedOut && exitPending && holdsClub) {
     if (!cancelMark) {
       markToAdd = `${CANCEL_MARK_PREFIX}${new Date(now).toISOString().slice(0, 10)}`;
-      console.log(`   ⏳ Cancelación detectada: baja del club en 15 días (${markToAdd})`);
+      console.log(`   ⏳ Detectada ${exitReason}: baja del club en 15 días (${markToAdd})`);
     } else {
       const detected = new Date(cancelMark.slice(CANCEL_MARK_PREFIX.length));
       const daysSince = (now - detected.getTime()) / DAY_MS;
@@ -488,14 +500,14 @@ async function reconcileCustomer(customerGid, now = Date.now()) {
         marksToRemove.push(cancelMark);
       } else if (!Number.isNaN(detected.getTime()) && daysSince >= 15) {
         console.log(
-          `   🚪 Baja del club: cancelación detectada hace ${daysSince.toFixed(0)} días (política de 15 días)`,
+          `   🚪 Baja del club: ${exitReason} detectada hace ${daysSince.toFixed(0)} días (política de 15 días)`,
         );
         desired = [];
         marksToRemove.push(cancelMark);
       }
     }
   } else if (cancelMark) {
-    marksToRemove.push(cancelMark); // reactivó, pausó o ya no tiene etiquetas del club
+    marksToRemove.push(cancelMark); // reactivó o ya no tiene etiquetas del club
   }
 
   // Incluimos las etiquetas del modelo antiguo para que la migración las retire sola.
